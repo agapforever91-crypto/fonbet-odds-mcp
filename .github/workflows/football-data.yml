@@ -33,3 +33,14 @@ jobs:
         with:
           name: football-data
           path: football-data/
+      - uses: actions/checkout@v4
+        with:
+          path: source
+      - name: Evaluate models
+        run: |
+          python -m pip install pandas==2.2.3 numpy==2.2.6 scipy==1.15.3
+          python source/analytics/multileague.py
+      - uses: actions/upload-artifact@v4
+        with:
+          name: analytics-report
+          path: reports/
