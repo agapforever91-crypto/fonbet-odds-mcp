@@ -346,3 +346,78 @@ def _market_search_text(market: dict[str, Any]) -> str:
         market.get("factor_id"),
     ]
     return " ".join(str(value) for value in values if value is not None)
+
+# Hierarchical markets, version 2
+
+def extract_markets(payload, event_id=None, offset=0, limit=200,
+                    query=None, include_raw=False):
+    events = {e['id']: e for e in _iter_events(payload)
+              if isinstance(e.get('id'), int)}
+    if event_id is None:
+        event_id = next(iter(events), None)
+    if event_id not in events:
+        raise ValueError('Requested event not found')
+    event = events[event_id]
+    selected = {event_id}
+    while True:
+        children = {i for i, e in events.items()
+                    if e.get('parentId') in selected}
+        if children <= selected:
+            break
+        selected.update(children)
+
+    sports = _sports_by_id(payload)
+    rows = []
+    advertised = 0
+    basic = {921, 922, 923, 924, 927, 928, 930, 931}
+    for block in payload.get('customFactors', []):
+        if not isinstance(block, dict) or block.get('e') not in selected:
+            continue
+        eid = block['e']
+        e = events[eid]
+        factors = block.get('factors', [])
+        advertised += block.get('countAll', len(factors)) or 0
+        path = []
+        current = eid
+        seen = set()
+        while current in events and current not in seen:
+            seen.add(current)
+            item = events[current]
+            path.append(item.get('name') or item.get('team1')
+                        if current != event_id else _event_name(event))
+            if current == event_id:
+                break
+            current = item.get('parentId')
+        context = ' / '.join(str(x) for x in reversed(path) if x)
+        for f in factors:
+            if not isinstance(f, dict):
+                continue
+            row = _normalize_factor(f, {}, include_raw=include_raw)
+            label = (_known_factor_label(f.get('f'), f.get('pt'))
+                     if f.get('f') in basic else None)
+            row.update(event_id=eid, parent_id=e.get('parentId'),
+                       event_path=context, status=e.get('place'),
+                       label=label, name=label,
+                       label_source='legacy_basic' if label else 'unknown',
+                       raw=f)
+            rows.append(row)
+    total = len(rows)
+    unknown = sum(r['label'] is None for r in rows)
+    if query:
+        needle = query.casefold().strip()
+        rows = [r for r in rows if needle in
+                (_market_search_text(r) + ' ' + r['event_path']).casefold()]
+    offset = max(0, offset)
+    limit = max(1, min(limit, 500))
+    return {
+        'event': {'id': event_id, 'name': _event_name(event),
+                  'sport': _sport_name(sports, event.get('sportId'), True),
+                  'league': _sport_name(sports, event.get('sportId'), False),
+                  'start_time': event.get('startTime'), 'status': event.get('place')},
+        'markets': rows[offset:offset + limit],
+        'market_count': len(rows), 'total_market_count': total,
+        'advertised_count': advertised, 'unknown_count': unknown,
+        'event_count': len(selected), 'offset': offset, 'limit': limit,
+        'next_offset': offset + limit if offset + limit < len(rows) else None,
+        'packet_version': payload.get('packetVersion'),
+    }
