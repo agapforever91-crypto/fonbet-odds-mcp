@@ -1,6 +1,6 @@
 services:
   - type: web
-    name: fonbet-odds-mcp
+    name: fonbet-odds-mcp-v2
     runtime: python
     plan: free
     buildCommand: pip install -e .
