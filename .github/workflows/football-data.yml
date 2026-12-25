@@ -42,7 +42,7 @@ jobs:
       - name: Evaluate models
         run: |
           python -m pip install --only-binary=:all: pandas==2.2.3 numpy==2.2.6 scipy==1.15.3
-          python -u source/analytics/multileague.py
+          python -u source/analytics/calibrated.py
       - uses: actions/upload-artifact@v4
         with:
           name: analytics-report
