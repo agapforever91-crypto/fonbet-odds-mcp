@@ -421,3 +421,96 @@ def extract_markets(payload, event_id=None, offset=0, limit=200,
         'next_offset': offset + limit if offset + limit < len(rows) else None,
         'packet_version': payload.get('packetVersion'),
     }
+
+# Partial market catalog, v3. Append after the v2 code.
+# Source: existing Apify dataset 8NCsV8dmkqbJBCIcb (2026-12-25).
+# Only unambiguous archive labels for the observed sport and event kind.
+_ARCHIVE_GROUPS_V3 = {
+    ('Киберспорт', 1): ([910,927,989], [912,928,991], [930,1696,1727], [931,1697,1728], [1809], [1810], [1854], [1871]),
+    ('Теннис', 1): ([910,989,1569,1845], [912,991,1572,1846], [1696,1727,1730,1848], [1697,1728,1731,1849], [974], [976], [978], [980]),
+    ('Теннис', 100501): ([910,989,1845], [912,991,1846], [1696,1727,1730,1733,1848], [1697,1728,1731,1734,1849], [974], [976], [978], [980]),
+    ('Волейбол', 1): ([1845], [1846], [1848], [1849], [], [], [], []),
+    ('Волейбол', 100501): ([910,989,1845], [912,991,1846], [1696,1727,1848], [1697,1728,1849], [1818,1821], [1819,1822], [1883,1886], [1884,1887]),
+    ('Настольный теннис', 1): ([910,989,1845], [912,991,1846], [1696,1727,1730,1733,1736,1739,1848], [1697,1728,1731,1734,1737,1791,1849], [1809,1812,1815,1818,1821], [1810,1813,1816,1819,1822], [1854,1873,1880,1883,1886], [1871,1874,1881,1884,1887]),
+    ('Настольный теннис', 100501): ([910,989,1845], [912,991,1846], [1696,1727,1730,1733,1848], [1697,1728,1731,1734,1849], [1809,1812,1815,1818], [1810,1813,1816,1819], [1854,1873,1880,1883], [1871,1874,1881,1884]),
+}
+_ARCHIVE_LABELS_V3 = (
+    ('Фора', 'Фора 1'), ('Фора', 'Фора 2'),
+    ('Тотал', 'Тотал больше'), ('Тотал', 'Тотал меньше'),
+    ('Индивидуальный тотал 1', 'ИТ1 больше'),
+    ('Индивидуальный тотал 1', 'ИТ1 меньше'),
+    ('Индивидуальный тотал 2', 'ИТ2 больше'),
+    ('Индивидуальный тотал 2', 'ИТ2 меньше'),
+)
+_ARCHIVE_MAP_V3 = {
+    (sport, kind, fid): meaning
+    for (sport, kind), groups in _ARCHIVE_GROUPS_V3.items()
+    for ids, meaning in zip(groups, _ARCHIVE_LABELS_V3)
+    for fid in ids
+}
+# Historical hockey example, not a current official catalog.
+# https://gist.github.com/netwood/eb27a27abe154531fd434795cff2ea3e
+_HOCKEY_MAP_V3 = {
+    925: ('Двойные шансы', 'X2'),
+    1571: ('Двойные шансы', '12'),
+    7035: ('Победа с ОТ и буллитами', 'Победа команды 1 с ОТ и буллитами'),
+    7036: ('Победа с ОТ и буллитами', 'Победа команды 2 с ОТ и буллитами'),
+}
+# Correct legacy dictionary for other functions, but do not assume these
+# labels are confirmed for every context in the new event extractor.
+_KNOWN_FACTOR_NAMES.update({925: 'X2', 1571: '12'})
+_extract_markets_v2 = extract_markets
+
+
+def extract_markets(payload, event_id=None, offset=0, limit=200,
+                    query=None, include_raw=False):
+    # Read every page of the SAME in-memory payload; no extra HTTP calls.
+    result = _extract_markets_v2(payload, event_id=event_id, offset=0,
+                                 limit=500, query=None, include_raw=True)
+    rows = list(result['markets'])
+    cursor = result.get('next_offset')
+    while cursor is not None:
+        part = _extract_markets_v2(payload, event_id=event_id,
+                                   offset=cursor, limit=500, query=None,
+                                   include_raw=True)
+        rows.extend(part['markets'])
+        nxt = part.get('next_offset')
+        if nxt is not None and nxt <= cursor:
+            raise ValueError('Non-advancing market pagination')
+        cursor = nxt
+    events = {e['id']: e for e in _iter_events(payload)
+              if isinstance(e.get('id'), int)}
+    sports = _sports_by_id(payload)
+    for row in rows:
+        event = events.get(row.get('event_id'), {})
+        sport = _sport_name(sports, event.get('sportId'), True)
+        kind = event.get('kind')
+        fid = row.get('factor_id')
+        row['event_kind'] = kind
+        row['label_verified_live'] = False
+        meaning = _ARCHIVE_MAP_V3.get((sport, kind, fid))
+        if meaning and row.get('param_text') not in (None, ''):
+            group, name = meaning
+            name = f"{name} ({row['param_text']})"
+            row.update(group=group, label=name, name=name,
+                       label_source='archive_apify_20261225')
+        elif sport == 'Хоккей' and kind == 1 and fid in _HOCKEY_MAP_V3:
+            group, name = _HOCKEY_MAP_V3[fid]
+            row.update(group=group, label=name, name=name,
+                       label_source='historical_example_2019')
+        if not include_raw:
+            row.pop('raw', None)
+            row.pop('metadata', None)
+    result['unknown_count'] = sum(not r.get('label') for r in rows)
+    result['named_count'] = len(rows) - result['unknown_count']
+    result['total_market_count'] = len(rows)
+    if query and query.strip():
+        needle = query.casefold().strip()
+        rows = [r for r in rows if needle in
+                (_market_search_text(r) + ' ' + r.get('event_path', '')).casefold()]
+    offset = max(0, offset)
+    limit = max(1, min(limit, 500))
+    result.update(markets=rows[offset:offset+limit], market_count=len(rows),
+                  offset=offset, limit=limit,
+                  next_offset=offset+limit if offset+limit < len(rows) else None)
+    return result
