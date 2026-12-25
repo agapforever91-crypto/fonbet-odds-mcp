@@ -1,0 +1,35 @@
+name: Football historical data
+on:
+  push:
+    branches: [football-data-loader]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  download:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download and validate CSV
+        shell: bash
+        run: |
+          mkdir -p football-data
+          for season in 2223 2324 2425 2526 2627; do
+            mkdir -p football-data/$season
+            for league in E0 E1 SP1 D1 I1 F1 N1 P1 B1 T1 SC0; do
+              curl --fail --location --retry 2 --max-time 60 "https://www.football-data.co.uk/mmz4281/$season/$league.csv" -o "football-data/$season/$league.csv"
+            done
+          done
+          python - <<'PY'
+          import csv, pathlib
+          for p in sorted(pathlib.Path('football-data').rglob('*.csv')):
+              with p.open(encoding='latin-1', newline='') as f:
+                  r = csv.DictReader(f)
+                  assert {'Date','HomeTeam','AwayTeam','FTHG','FTAG','FTR'} <= set(r.fieldnames or []), p
+                  n = sum(bool(x.get('HomeTeam') and x.get('AwayTeam') and x.get('FTR')) for x in r)
+                  assert n > 0, p
+                  print(p, n)
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: football-data
+          path: football-data/
