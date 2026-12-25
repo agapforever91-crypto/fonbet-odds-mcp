@@ -34,6 +34,14 @@ class ServerImportTests(unittest.TestCase):
         from fonbet_mcp.server import mcp
         self.assertIsNotNone(mcp)
 
+    def test_http_liveness(self):
+        from starlette.testclient import TestClient
+        from fonbet_mcp.server import mcp
+        with TestClient(mcp.streamable_http_app()) as client:
+            response = client.get("/health")
+            self.assertEqual(response.status_code, 200)
+            self.assertEqual(response.json(), {"status": "ok"})
+
 
 if __name__ == "__main__":
     unittest.main()
