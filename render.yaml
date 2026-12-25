@@ -3,6 +3,8 @@ services:
     name: fonbet-odds-mcp-v2
     runtime: python
     plan: free
+    autoDeployTrigger: checksPass
+    healthCheckPath: /health
     buildCommand: pip install -e .
     startCommand: python -m fonbet_mcp.server
     envVars:
