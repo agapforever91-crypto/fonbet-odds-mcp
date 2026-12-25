@@ -41,8 +41,8 @@ jobs:
           python-version: '3.12'
       - name: Evaluate models
         run: |
-          python -m pip install --only-binary=:all: pandas==2.2.3 numpy==2.2.6 scipy==1.15.3
-          python -u source/analytics/dynamic.py
+          python -m pip install --only-binary=:all: pandas==2.2.3 numpy==2.2.6 scipy==1.15.3 scikit-learn==1.6.1
+          python -u source/analytics/boosting.py
       - uses: actions/upload-artifact@v4
         with:
           name: analytics-report
