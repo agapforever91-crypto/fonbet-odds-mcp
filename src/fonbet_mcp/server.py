@@ -5,6 +5,8 @@ from typing import Any, Literal, cast
 
 from mcp.server.fastmcp import FastMCP
 from mcp.server.fastmcp.server import TransportSecuritySettings
+from starlette.requests import Request
+from starlette.responses import JSONResponse
 
 from fonbet_mcp.config import load_settings
 from fonbet_mcp.fonbet import (
@@ -44,6 +46,12 @@ mcp = FastMCP(
         allowed_hosts=allowed_hosts,
     ),
 )
+
+
+@mcp.custom_route("/health", methods=["GET"])
+async def health_check(request: Request) -> JSONResponse:
+    """Liveness probe; no external calls or sensitive information."""
+    return JSONResponse({"status": "ok"})
 
 
 @mcp.tool()
