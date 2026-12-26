@@ -51,9 +51,14 @@ class FonbetClient:
     async def _get(self, path: str, params: dict[str, Any]) -> dict[str, Any]:
         headers = {"user-agent": "Mozilla/5.0", "referer": "https://fon.bet/"}
         async with httpx.AsyncClient(timeout=self.timeout, headers=headers) as client:
-            response = await client.get(f"{self.base_url}{path}", params=params)
-            response.raise_for_status()
-            payload = response.json()
+            try:
+                response = await client.get(f"{self.base_url}{path}", params=params)
+                response.raise_for_status()
+                payload = response.json()
+            except (httpx.HTTPError, ValueError) as exc:
+                import logging
+                logging.getLogger(__name__).exception("Fonbet upstream failure: %s (%s)", path, type(exc).__name__)
+                raise RuntimeError(f"Fonbet upstream {path}: {type(exc).__name__}") from exc
         if not isinstance(payload, dict):
             raise ValueError("Fonbet returned a non-object JSON payload")
         return payload
