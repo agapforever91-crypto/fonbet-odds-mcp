@@ -21,7 +21,16 @@ class EventSummary:
     status: str | None
 
 
+class UpstreamUnavailable(RuntimeError):
+    """No verified current data; do not serve cached data as live."""
+
+
 class FonbetClient:
+    _CONFIG_URL = "https://fon.bet/urls.json"
+    _CONFIG_TTL = 300.0
+    _FAILURE_COOLDOWN = 300.0
+    _TECHNICAL_COOLDOWN = 60.0
+
     def __init__(
         self,
         base_url: str,
@@ -29,16 +38,21 @@ class FonbetClient:
         timeout: float = 20,
         current_line_path: str = "/events/listBase",
         event_view_path: str = "/events/event",
+        *,
+        transport: httpx.AsyncBaseTransport | None = None,
     ) -> None:
+        import asyncio
+        # The configured base_url is retained for compatibility, but never
+        # used as a fallback without a successful current configuration.
         self.base_url = base_url.rstrip("/")
-        self._hosts = list(dict.fromkeys([self.base_url,
-            "https://line-lb52.bk6bba-resources.ru",
-            "https://line-vk01-w.bk6bba-resources.ru",
-            "https://line-vk02-w.bk6bba-resources.ru",
-        ]))
+        self._hosts: list[str] = []
         self._refresh_at = 0.0
+        self._blocked_until = 0.0
+        self._block_reason = ""
+        self._lock = asyncio.Lock()
+        self._transport = transport
         self.scope_market = scope_market
-        self.timeout = timeout
+        self.timeout = max(0.1, float(timeout))
         self.current_line_path = current_line_path
         self.event_view_path = event_view_path
 
@@ -46,67 +60,176 @@ class FonbetClient:
         return await self._get(
             self.current_line_path.format(lang=lang),
             params={"scopeMarket": self.scope_market, "lang": lang},
+            event_id=None,
         )
 
     async def event_view(self, event_id: int, lang: str = "ru") -> dict[str, Any]:
         return await self._get(
             self.event_view_path,
             params={"eventId": event_id, "lang": lang, "scopeMarket": self.scope_market},
+            event_id=event_id,
         )
 
-    async def _get(self, path: str, params: dict[str, Any]) -> dict[str, Any]:
+    def _block(self, reason: str, delay: float | None = None) -> None:
+        import time
+        self._block_reason = reason
+        self._blocked_until = time.monotonic() + (self._FAILURE_COOLDOWN if delay is None else delay)
+        self._refresh_at = 0.0
+        self._hosts = []
+        raise UpstreamUnavailable(reason)
+
+    @staticmethod
+    def _retry_delay(response: httpx.Response) -> float:
+        from datetime import datetime, timezone
+        from email.utils import parsedate_to_datetime
+        value = response.headers.get("retry-after", "")
+        try:
+            seconds = float(value)
+        except ValueError:
+            try:
+                t = parsedate_to_datetime(value)
+                if t.tzinfo is None:
+                    t = t.replace(tzinfo=timezone.utc)
+                seconds = (t - datetime.now(timezone.utc)).total_seconds()
+            except (TypeError, ValueError, OverflowError):
+                seconds = 0.0
+        import math
+        return max(300.0, seconds) if math.isfinite(seconds) else 300.0
+
+    @staticmethod
+    def _diagnostic(label: str, response: httpx.Response) -> None:
         import logging
+        from urllib.parse import urlsplit
+        u = urlsplit(str(response.url))
+        # Never log headers other than the media type, body text, URL query or credentials.
+        ct = response.headers.get("content-type", "").split(";")[0].strip().lower()
+        media = ct if ct in {"application/json", "text/html", "application/xhtml+xml", "text/plain"} else "other_or_missing"
+        prefix = response.content[:512].lstrip().lower()
+        kind = "html" if "html" in ct or prefix.startswith((b"<!doctype html", b"<html", b"<head", b"<body")) else "non_html"
+        logging.getLogger(__name__).log(
+            logging.WARNING if response.status_code != 200 or kind == "html" or "json" not in ct else logging.INFO,
+            "Fonbet %s status=%s media=%s bytes=%s origin=%s path=%s classification=%s",
+            label, response.status_code, media, len(response.content), u.hostname, u.path, kind,
+        )
+
+    def _check_response(self, label: str, response: httpx.Response) -> Any:
+        self._diagnostic(label, response)
+        status = response.status_code
+        if status == 429:
+            self._block(f"{label} HTTP 429; access rate-limited", self._retry_delay(response))
+        if status == 503 and "retry-after" in response.headers:
+            self._block(f"{label} HTTP 503; Retry-After received", self._retry_delay(response))
+        if 300 <= status < 500:
+            self._block(f"{label} HTTP {status}; access not confirmed")
+        ct = response.headers.get("content-type", "").lower()
+        prefix = response.content[:512].lstrip().lower()
+        # Even a 5xx HTML response may indicate an access policy. Do not rotate hosts.
+        if "html" in ct or prefix.startswith((b"<!doctype html", b"<html", b"<head", b"<body")):
+            self._block(f"{label} returned HTML; access status unknown")
+        response.raise_for_status()
+        try:
+            if "json" not in ct:
+                raise ValueError("unexpected content type")
+            return response.json()
+        except (ValueError, UnicodeError):
+            self._block(f"{label} returned non-JSON or unexpected media; access status unknown")
+
+    async def _refresh(self, client: httpx.AsyncClient) -> None:
         import time
         from urllib.parse import urlsplit
-        log = logging.getLogger(__name__)
-        async with httpx.AsyncClient(timeout=httpx.Timeout(self.timeout, connect=5.0)) as client:
-            if time.monotonic() >= self._refresh_at:
-                self._refresh_at = time.monotonic() + 300
-                try:
-                    config = await client.get("https://fon.bet/urls.json")
-                    if config.status_code in (401, 403, 429):
-                        raise RuntimeError(f"Configuration access restricted: {config.status_code}")
-                    if 400 <= config.status_code < 500:
-                        raise RuntimeError(f"Configuration HTTP {config.status_code}")
-                    config.raise_for_status()
-                    if "html" in config.headers.get("content-type", "").lower():
-                        raise RuntimeError("Configuration returned HTML; access status unknown")
-                    data = config.json()
-                    candidates = [x for group in data.get("lineQueues", []) for x in group] + data.get("line", [])
-                    hosts = []
-                    for raw in candidates:
-                        if not isinstance(raw, str):
-                            continue
-                        url = "https:" + raw if raw.startswith("//") else raw
-                        parsed = urlsplit(url)
-                        if (parsed.scheme == "https" and parsed.hostname
-                                and parsed.hostname.endswith((".bk6bba-resources.com", ".bk6bba-resources.ru"))
-                                and not parsed.username and not parsed.password
-                                and not parsed.query and not parsed.fragment
-                                and parsed.path in ("", "/")):
-                            hosts.append(url.rstrip("/"))
-                    if hosts:
-                        self._hosts = list(dict.fromkeys(hosts))
-                except (httpx.TransportError, httpx.HTTPStatusError) as exc:
-                    log.warning("Configuration refresh failed: %s", type(exc).__name__)
-            last = None
-            for host in self._hosts:
-                try:
-                    response = await client.get(f"{host}{path}", params=params)
-                    if response.status_code < 500 and response.status_code >= 400:
-                        raise RuntimeError(f"Fonbet upstream HTTP {response.status_code}")
-                    response.raise_for_status()
-                    payload = response.json()
-                    if not isinstance(payload, dict) or not isinstance(payload.get("events"), list):
-                        raise ValueError("Invalid line payload")
-                    self._hosts = [host] + [h for h in self._hosts if h != host]
-                    return payload
-                except (httpx.TransportError, httpx.HTTPStatusError, ValueError) as exc:
-                    last = exc
-                    log.warning("Fonbet upstream %s: %s", host, type(exc).__name__)
-            self._refresh_at = 0.0
-            raise RuntimeError(f"Fonbet upstream {path}: {type(last).__name__}") from last
+        try:
+            response = await client.get(self._CONFIG_URL)
+            data = self._check_response("Configuration", response)
+        except (httpx.TransportError, httpx.HTTPStatusError) as exc:
+            self._block(f"Configuration unavailable: {type(exc).__name__}", self._TECHNICAL_COOLDOWN)
+        if not isinstance(data, dict) or not isinstance(data.get("line"), list):
+            self._block("Configuration invalid: missing line array")
+        hosts = []
+        for raw in data["line"]:
+            if not isinstance(raw, str):
+                continue
+            url = "https:" + raw if raw.startswith("//") else raw
+            try:
+                parsed = urlsplit(url)
+                if (parsed.scheme == "https" and parsed.hostname
+                        and parsed.hostname.endswith((".bk6bba-resources.com", ".bk6bba-resources.ru"))
+                        and not parsed.username and not parsed.password
+                        and not parsed.query and not parsed.fragment
+                        and parsed.port in (None, 443) and parsed.path in ("", "/")):
+                    hosts.append(url.rstrip("/"))
+            except ValueError:
+                continue
+        if not hosts:
+            self._block("Configuration invalid: no valid published primary line hosts")
+        self._hosts = list(dict.fromkeys(hosts))
+        self._refresh_at = time.monotonic() + self._CONFIG_TTL
+        self._blocked_until = 0.0
+        self._block_reason = ""
 
+    def _validate_payload(self, data: Any, event_id: int | None) -> dict[str, Any]:
+        if not isinstance(data, dict) or not isinstance(data.get("events"), list):
+            self._block("Upstream invalid payload: missing events array")
+        events = data["events"]
+        if any(not isinstance(e, dict) or type(e.get("id")) is not int for e in events):
+            self._block("Upstream invalid event structure")
+        ids = {e["id"] for e in events}
+        if len(ids) != len(events):
+            self._block("Upstream invalid payload: duplicate event identifiers")
+        for key in ("sports", "customFactors"):
+            if key in data and (not isinstance(data[key], list) or any(not isinstance(i, dict) for i in data[key])):
+                self._block(f"Upstream invalid {key} structure")
+        # Full line requires sports and factor metadata; a match view may be narrower.
+        if event_id is None and (not events or not isinstance(data.get("sports"), list)
+                                or not isinstance(data.get("customFactors"), list)):
+            self._block("Upstream incomplete current line payload")
+        for block in data.get("customFactors", []):
+            if type(block.get("e")) is not int or not isinstance(block.get("factors"), list):
+                self._block("Upstream invalid factor block")
+            if any(not isinstance(f, dict) or type(f.get("f")) is not int for f in block["factors"]):
+                self._block("Upstream invalid factor structure")
+        if event_id is not None and event_id not in ids:
+            raise ValueError("Requested event not found in verified event view")
+        return data
+
+    async def _get(self, path: str, params: dict[str, Any], event_id: int | None = None) -> dict[str, Any]:
+        import asyncio
+        import logging
+        import time
+        log = logging.getLogger(__name__)
+        acquired = False
+        try:
+            async with asyncio.timeout(self.timeout):
+                async with self._lock:
+                    acquired = True
+                    if time.monotonic() < self._blocked_until:
+                        raise UpstreamUnavailable(self._block_reason + "; cooldown active")
+                    async with httpx.AsyncClient(
+                        timeout=httpx.Timeout(self.timeout, connect=min(5.0, self.timeout)),
+                        transport=self._transport,
+                        follow_redirects=False,
+                    ) as client:
+                        if not self._hosts or time.monotonic() >= self._refresh_at:
+                            await self._refresh(client)
+                        last = None
+                        # Only technical errors on a verified configuration may use
+                        # one other published primary host. Never retry restrictions.
+                        for host in self._hosts[:2]:
+                            try:
+                                response = await client.get(f"{host}{path}", params=params)
+                                payload = self._check_response("Upstream", response)
+                            except (httpx.TransportError, httpx.HTTPStatusError) as exc:
+                                last = type(exc).__name__
+                                log.warning("Fonbet upstream technical failure: %s", last)
+                                continue
+                            data = self._validate_payload(payload, event_id)
+                            self._hosts = [host] + [h for h in self._hosts if h != host]
+                            return data
+                        self._block(f"Upstream unavailable: {last}", self._TECHNICAL_COOLDOWN)
+        except TimeoutError:
+            # Lock wait timeout must not mutate another request's state.
+            if acquired:
+                self._block("Upstream total request deadline exceeded", self._TECHNICAL_COOLDOWN)
+            raise UpstreamUnavailable("Upstream request queue deadline exceeded") from None
 
 def search_events(payload: dict[str, Any], query: str, limit: int = 20) -> list[EventSummary]:
     needle = query.casefold().strip()
