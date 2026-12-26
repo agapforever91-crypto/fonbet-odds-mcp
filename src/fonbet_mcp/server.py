@@ -9,8 +9,8 @@ from starlette.requests import Request
 from starlette.responses import JSONResponse
 
 from fonbet_mcp.config import load_settings
+from fonbet_mcp.approved_feed import ApprovedFeed
 from fonbet_mcp.fonbet import (
-    FonbetClient,
     extract_day_specials,
     extract_markets,
     extract_odds,
@@ -19,13 +19,7 @@ from fonbet_mcp.fonbet import (
 )
 
 settings = load_settings()
-client = FonbetClient(
-    base_url=settings.base_url,
-    scope_market=settings.scope_market,
-    timeout=settings.timeout,
-    current_line_path=settings.current_line_path,
-    event_view_path=settings.event_view_path,
-)
+client = ApprovedFeed.from_env(timeout=settings.timeout)
 allowed_hosts = [item.strip() for item in os.getenv("MCP_ALLOWED_HOSTS", "").split(",") if item.strip()]
 dns_rebinding_protection = os.getenv("MCP_DNS_REBINDING_PROTECTION", "false").lower() == "true"
 server_port = int(os.getenv("PORT", os.getenv("MCP_PORT", "8000")))
@@ -52,6 +46,19 @@ mcp = FastMCP(
 async def health_check(request: Request) -> JSONResponse:
     """Liveness probe; no external calls or sensitive information."""
     return JSONResponse({"status": "ok"})
+
+
+@mcp.custom_route("/line-health", methods=["GET"])
+async def line_health(request: Request) -> JSONResponse:
+    """Readiness only; never triggers upstream traffic."""
+    status = client.health()
+    return JSONResponse(status, status_code=200 if status["status"] == "fresh" else 503)
+
+
+@mcp.tool()
+async def fonbet_line_status() -> dict[str, Any]:
+    """Return verified source readiness without initiating upstream access."""
+    return client.health()
 
 
 @mcp.tool()
