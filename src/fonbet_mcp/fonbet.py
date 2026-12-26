@@ -31,6 +31,8 @@ class FonbetClient:
         event_view_path: str = "/events/event",
     ) -> None:
         self.base_url = base_url.rstrip("/")
+        self._hosts = [self.base_url]
+        self._refresh_at = 0.0
         self.scope_market = scope_market
         self.timeout = timeout
         self.current_line_path = current_line_path
@@ -49,19 +51,53 @@ class FonbetClient:
         )
 
     async def _get(self, path: str, params: dict[str, Any]) -> dict[str, Any]:
-        headers = {"user-agent": "Mozilla/5.0", "referer": "https://fon.bet/"}
-        async with httpx.AsyncClient(timeout=self.timeout, headers=headers) as client:
-            try:
-                response = await client.get(f"{self.base_url}{path}", params=params)
-                response.raise_for_status()
-                payload = response.json()
-            except (httpx.HTTPError, ValueError) as exc:
-                import logging
-                logging.getLogger(__name__).exception("Fonbet upstream failure: %s (%s)", path, type(exc).__name__)
-                raise RuntimeError(f"Fonbet upstream {path}: {type(exc).__name__}") from exc
-        if not isinstance(payload, dict):
-            raise ValueError("Fonbet returned a non-object JSON payload")
-        return payload
+        import logging
+        import time
+        from urllib.parse import urlsplit
+        log = logging.getLogger(__name__)
+        async with httpx.AsyncClient(timeout=httpx.Timeout(self.timeout, connect=5.0)) as client:
+            if time.monotonic() >= self._refresh_at:
+                self._refresh_at = time.monotonic() + 300
+                try:
+                    config = await client.get("https://fon.bet/urls.json")
+                    if config.status_code in (401, 403, 429):
+                        raise RuntimeError(f"Configuration access restricted: {config.status_code}")
+                    config.raise_for_status()
+                    data = config.json()
+                    candidates = [x for group in data.get("lineQueues", []) for x in group] + data.get("line", [])
+                    hosts = []
+                    for raw in candidates:
+                        if not isinstance(raw, str):
+                            continue
+                        url = "https:" + raw if raw.startswith("//") else raw
+                        parsed = urlsplit(url)
+                        if (parsed.scheme == "https" and parsed.hostname
+                                and parsed.hostname.endswith((".bk6bba-resources.com", ".bk6bba-resources.ru"))
+                                and not parsed.username and not parsed.password
+                                and not parsed.query and not parsed.fragment
+                                and parsed.path in ("", "/")):
+                            hosts.append(url.rstrip("/"))
+                    if hosts:
+                        self._hosts = list(dict.fromkeys(hosts))
+                except (httpx.HTTPError, ValueError, TypeError, AttributeError) as exc:
+                    log.warning("Configuration refresh failed: %s", type(exc).__name__)
+            last = None
+            for host in self._hosts:
+                try:
+                    response = await client.get(f"{host}{path}", params=params)
+                    if response.status_code < 500 and response.status_code >= 400:
+                        raise RuntimeError(f"Fonbet upstream HTTP {response.status_code}")
+                    response.raise_for_status()
+                    payload = response.json()
+                    if not isinstance(payload, dict) or not isinstance(payload.get("events"), list):
+                        raise ValueError("Invalid line payload")
+                    self._hosts = [host] + [h for h in self._hosts if h != host]
+                    return payload
+                except (httpx.TransportError, httpx.HTTPStatusError, ValueError) as exc:
+                    last = exc
+                    log.warning("Fonbet upstream %s: %s", host, type(exc).__name__)
+            self._refresh_at = 0.0
+            raise RuntimeError(f"Fonbet upstream {path}: {type(last).__name__}") from last
 
 
 def search_events(payload: dict[str, Any], query: str, limit: int = 20) -> list[EventSummary]:
