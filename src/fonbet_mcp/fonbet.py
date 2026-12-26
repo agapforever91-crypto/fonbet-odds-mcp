@@ -31,7 +31,11 @@ class FonbetClient:
         event_view_path: str = "/events/event",
     ) -> None:
         self.base_url = base_url.rstrip("/")
-        self._hosts = [self.base_url]
+        self._hosts = list(dict.fromkeys([self.base_url,
+            "https://line-lb52.bk6bba-resources.ru",
+            "https://line-vk01-w.bk6bba-resources.ru",
+            "https://line-vk02-w.bk6bba-resources.ru",
+        ]))
         self._refresh_at = 0.0
         self.scope_market = scope_market
         self.timeout = timeout
@@ -62,7 +66,11 @@ class FonbetClient:
                     config = await client.get("https://fon.bet/urls.json")
                     if config.status_code in (401, 403, 429):
                         raise RuntimeError(f"Configuration access restricted: {config.status_code}")
+                    if 400 <= config.status_code < 500:
+                        raise RuntimeError(f"Configuration HTTP {config.status_code}")
                     config.raise_for_status()
+                    if "html" in config.headers.get("content-type", "").lower():
+                        raise RuntimeError("Configuration returned HTML; access status unknown")
                     data = config.json()
                     candidates = [x for group in data.get("lineQueues", []) for x in group] + data.get("line", [])
                     hosts = []
@@ -79,7 +87,7 @@ class FonbetClient:
                             hosts.append(url.rstrip("/"))
                     if hosts:
                         self._hosts = list(dict.fromkeys(hosts))
-                except (httpx.HTTPError, ValueError, TypeError, AttributeError) as exc:
+                except (httpx.TransportError, httpx.HTTPStatusError) as exc:
                     log.warning("Configuration refresh failed: %s", type(exc).__name__)
             last = None
             for host in self._hosts:
